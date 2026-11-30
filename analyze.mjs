@@ -6,10 +6,23 @@ import { join } from "node:path";
 
 const dir = process.env.RESULTS_DIR ?? "results";
 
-const rows = (f) =>
-	existsSync(f)
-		? readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
-		: [];
+// A killed writer can leave a partial last line with no trailing newline.
+// Drop only that incomplete line; a finished bad line still throws.
+function rows(f) {
+	if (!existsSync(f)) return [];
+	const text = readFileSync(f, "utf8");
+	const lines = text.split("\n").filter((l) => l !== "");
+	const out = [];
+	for (let i = 0; i < lines.length; i++) {
+		try {
+			out.push(JSON.parse(lines[i]));
+		} catch (e) {
+			if (i === lines.length - 1 && !text.endsWith("\n")) break;
+			throw e;
+		}
+	}
+	return out;
+}
 const raw = rows(join(dir, "raw.jsonl"));
 const nodeHost = rows(join(dir, "node-host.jsonl"));
 const edgeAll = rows(join(dir, "edge.jsonl"));
@@ -20,7 +33,7 @@ const edgeControlBisect = edgeAll.filter((r) => r.suite === "edge-control-bisect
 const machine = existsSync(join(dir, "machine.json")) ? JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")) : null;
 
 const q = (xs, p) => {
-	const s = [...xs].sort((a, b) => a - b);
+	const s = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
 	if (!s.length) return null;
 	return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1) + 0.5))];
 };
@@ -44,12 +57,18 @@ const matrix = raw.filter((r) => r.suite === "matrix" && String(r.runId).startsW
 const byPayload = new Map();
 for (const r of matrix) {
 	const e = byPayload.get(r.payload) ?? { payload: r.payload, shape: r.shape, bytes: r.bytes, cold: [], warm: [], same: [], errors: [], passes: 0, outer: [], extra: [] };
-	e.cold.push(...r.coldMs);
-	e.warm.push(...r.warmMs);
-	e.same.push(...r.sameSourceColdMs);
-	e.errors.push(...r.coldErrors, ...r.sameSourceErrors);
-	if (r.coldOuterMs) e.outer.push(...r.coldOuterMs);
-	if (r.coldOuterMs && r.tinyColdOuterMs) e.extra.push(...r.coldOuterMs.map((c, i) => c - r.tinyColdOuterMs[i]));
+	e.cold.push(...(r.coldMs ?? []).filter((x) => Number.isFinite(x)));
+	e.warm.push(...(r.warmMs ?? []).filter((x) => Number.isFinite(x)));
+	e.same.push(...(r.sameSourceColdMs ?? []).filter((x) => Number.isFinite(x)));
+	e.errors.push(...(r.coldErrors ?? []), ...(r.sameSourceErrors ?? []));
+	if (Array.isArray(r.coldOuterMs)) e.outer.push(...r.coldOuterMs.filter((x) => Number.isFinite(x)));
+	if (Array.isArray(r.coldOuterMs) && Array.isArray(r.tinyColdOuterMs)) {
+		const n = Math.min(r.coldOuterMs.length, r.tinyColdOuterMs.length);
+		for (let i = 0; i < n; i++) {
+			const d = r.coldOuterMs[i] - r.tinyColdOuterMs[i];
+			if (Number.isFinite(d)) e.extra.push(d);
+		}
+	}
 	e.passes++;
 	byPayload.set(r.payload, e);
 }
@@ -81,15 +100,22 @@ const baseline = table.find((t) => t.payload === "real-audit-log")?.coldP50 ?? 0
 // Least-squares slope (ms per MB) per shape.
 function fit(shape) {
 	// Paired "extra over the tiny plugin" when the run has it, else plain cold.
-	const pts = table.filter((t) => t.shape === shape).map((t) => [t.bytes / 1048576, t.extraP50 ?? t.coldP50]);
+	const pts = table
+		.filter((t) => t.shape === shape)
+		.map((t) => [t.bytes / 1048576, t.extraP50 ?? t.coldP50])
+		.filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
 	const n = pts.length;
 	if (n < 2) return null;
 	const mx = pts.reduce((s, p) => s + p[0], 0) / n;
 	const my = pts.reduce((s, p) => s + p[1], 0) / n;
 	const sxy = pts.reduce((s, p) => s + (p[0] - mx) * (p[1] - my), 0);
 	const sxx = pts.reduce((s, p) => s + (p[0] - mx) ** 2, 0);
+	// Identical sizes make sxx 0, and 0/0 is NaN. There is no ms-per-MB slope then.
+	if (!(sxx > 0)) return null;
 	const slope = sxy / sxx;
-	return { shape, msPerMB: Math.round(slope * 10) / 10, interceptMs: Math.round((my - slope * mx) * 10) / 10 };
+	const intercept = my - slope * mx;
+	if (!Number.isFinite(slope) || !Number.isFinite(intercept)) return null;
+	return { shape, msPerMB: Math.round(slope * 10) / 10, interceptMs: Math.round(intercept * 10) / 10 };
 }
 const fits = ["real", "eager", "lazy", "data"].map(fit).filter(Boolean);
 
@@ -109,7 +135,7 @@ for (const r of edge) {
 	const k = `${r.payload}|${r.cpuMs}`;
 	const e = edgeBy.get(k) ?? { payload: r.payload, shape: r.shape, bytes: r.bytes, cpuMs: r.cpuMs, cold: [], warm: [], errors: [], colos: new Set() };
 	for (const c of r.cold) (c.error ? e.errors.push(c.error) : e.cold.push(c.ms));
-	for (const w of r.warm ?? []) if (!w.error) e.warm.push(w.ms);
+	for (const w of r.warm ?? []) (w.error ? e.errors.push(w.error) : e.warm.push(w.ms));
 	if (r.colo) e.colos.add(r.colo);
 	edgeBy.set(k, e);
 }

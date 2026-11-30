@@ -38,6 +38,24 @@ function describe(src) {
 }
 
 const REQ = { url: "https://bench.test/_emdash/api/plugins/bench/ping", method: "POST", headers: {}, meta: {} };
+// Payload files are flat names under the asset directory. Reject anything that
+// could normalise to another path, and reject counts that would loop forever
+// or hand Worker Loader a non-finite CPU limit.
+const PAYLOAD_NAME = /^[A-Za-z0-9._-]+$/;
+function countParam(value, fallback, max) {
+	if (value == null) return fallback;
+	if (!/^\d+$/.test(value)) return null;
+	const n = Number(value);
+	if (!Number.isSafeInteger(n) || n > max) return null;
+	return n;
+}
+function cpuParam(value) {
+	if (value == null) return 50;
+	if (!/^\d+$/.test(value)) return null;
+	const n = Number(value);
+	if (!Number.isSafeInteger(n) || n < 1 || n > 300_000) return null;
+	return n;
+}
 
 // The local harness's almost empty plugin, as a baseline: what loading any
 // plugin costs before its own code does anything.
@@ -94,9 +112,11 @@ export default {
 		if (url.pathname === "/diag") return Response.json({ exports: describe(exports), ctxExports: describe(ctx.exports), bridge: bridge(ctx).how, colo: request.cf?.colo ?? null });
 		if (url.pathname !== "/run") return new Response("GET /run?payload=<name>&cold=5&warm=5&cpuMs=50\n");
 		const name = url.searchParams.get("payload");
-		const cold = Number(url.searchParams.get("cold") ?? 5);
-		const warm = Number(url.searchParams.get("warm") ?? 5);
-		const cpuMs = Number(url.searchParams.get("cpuMs") ?? 50);
+		if (!name || !PAYLOAD_NAME.test(name)) return new Response("bad payload name\n", { status: 400 });
+		const cold = countParam(url.searchParams.get("cold"), 5, 30);
+		const warm = countParam(url.searchParams.get("warm"), 5, 30);
+		const cpuMs = cpuParam(url.searchParams.get("cpuMs"));
+		if (cold == null || warm == null || cpuMs == null) return new Response("bad cold, warm, or cpuMs\n", { status: 400 });
 		const { code, route } = await payload(env, name);
 		const br = bridge(ctx);
 		const coldRuns = [];

@@ -22,7 +22,20 @@ import { fileURLToPath } from "node:url";
 const base = process.argv[2];
 if (!base) throw new Error("usage: node run-edge.mjs <worker url>");
 const MODE = process.env.MODE ?? "timing";
-const PASSES = Number(process.env.PASSES ?? 3);
+const MODES = new Set(["timing", "bisect", "control", "all"]);
+if (!MODES.has(MODE)) throw new Error(`unknown MODE ${MODE} (expected timing, bisect, control, or all)`);
+
+function intEnv(name, fallback, min, max) {
+	const raw = process.env[name];
+	if (raw == null || raw === "") return fallback;
+	if (!/^\d+$/.test(raw)) throw new Error(`invalid ${name}`);
+	const n = Number(raw);
+	if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error(`${name} must be from ${min} to ${max}`);
+	return n;
+}
+const PASSES = intEnv("PASSES", 3, 1, 100);
+// One hung response must not stall the whole run. Slow 8 MB loads still fit.
+const FETCH_MS = intEnv("EDGE_FETCH_MS", 180_000, 1, 3_600_000);
 const here = fileURLToPath(new URL(".", import.meta.url));
 const resultsDir = resolve(here, "..", process.env.RESULTS_DIR ?? "results");
 mkdirSync(resultsDir, { recursive: true });
@@ -33,11 +46,17 @@ const write = (row) => appendFileSync(out, JSON.stringify(row) + "\n");
 const ONLY = process.env.ONLY?.split(",");
 // "tiny" is the worker's built-in almost empty plugin, the baseline for the rest.
 const TINY = { name: "tiny", shape: "tiny", bytes: 71 };
-const index = [TINY, ...(await (await fetch(`${base}/index.json`)).json())].filter((p) => !ONLY || ONLY.includes(p.name));
+async function fetchText(url) {
+	return fetch(url, { signal: AbortSignal.timeout(FETCH_MS) });
+}
+const indexRes = await fetchText(`${base}/index.json`);
+if (!indexRes.ok) throw new Error(`index ${indexRes.status}`);
+const index = [TINY, ...(await indexRes.json())].filter((p) => !ONLY || ONLY.includes(p.name));
 const shuffle = (xs) => xs.map((x) => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
 
 async function run(name, cold, warm, cpuMs) {
-	const r = await fetch(`${base}/run?payload=${name}&cold=${cold}&warm=${warm}&cpuMs=${cpuMs}`);
+	const q = new URLSearchParams({ payload: name, cold: String(cold), warm: String(warm), cpuMs: String(cpuMs) });
+	const r = await fetchText(`${base}/run?${q}`);
 	return r.ok ? r.json() : { error: `${r.status} ${(await r.text()).slice(0, 200)}` };
 }
 
@@ -66,16 +85,19 @@ async function bisect(p, suite) {
 		trials.push({ cpuMs, ok, results, error: body.error ?? null });
 		return ok;
 	};
-	// Find an upper bound, starting at EmDash's default.
+	// Find an upper bound, starting at EmDash's default. Always probe the 30 s
+	// ceiling: doubling 25.6 s jumps to 51.2 s and used to give up first, so a
+	// plugin that still loads at 30 s was reported as "fails even at 30 s".
+	const CPU_CEILING = 30_000;
 	let hi = 50;
 	let note = null;
 	while (!(await enough(hi))) {
-		hi *= 2;
-		if (hi > 30000) {
+		if (hi >= CPU_CEILING) {
 			hi = null;
 			note = "fails even at 30 s: not a CPU-limit failure";
 			break;
 		}
+		hi = Math.min(hi * 2, CPU_CEILING);
 	}
 	// Binary search down to 1 ms.
 	let lo = 0;
@@ -92,7 +114,7 @@ async function bisect(p, suite) {
 
 if (MODE === "bisect" || MODE === "all") {
 	// The baseline, real plugins, and eager and lazy code up to 2 MB; data payloads barely use CPU.
-	const BISECT_MAX = Number(process.env.BISECT_MAX_BYTES ?? 2 * 1024 * 1024 + 4096);
+	const BISECT_MAX = intEnv("BISECT_MAX_BYTES", 2 * 1024 * 1024 + 4096, 0, 64 * 1024 * 1024);
 	const list = index.filter((p) => p.shape === "tiny" || p.shape === "real" || ((p.shape === "eager" || p.shape === "lazy") && p.bytes <= BISECT_MAX));
 	for (const p of list) await bisect(p, "edge-bisect");
 }
